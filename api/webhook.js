@@ -566,56 +566,104 @@ export default async function handler(req, res) {
       text: decision.reply_to_user,
     });
 
-    // 2. Agar AI/System ne kaha ki Admin ko Alert bhejna zaroori hai (sab sahi hai ya real issue hai)
-    if (decision.escalate_to_admin && ADMIN_ID) {
+    // 2. Chat ko Firebase me bhi log karein (Permanent History)
+    try {
+      await fetch(`${FIREBASE_DB_URL}/support_logs/${from.id}.json`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          userName: firstName,
+          username,
+          userMessage: text || "[Media]",
+          aiReply: decision.reply_to_user.replace(/<[^>]*>/g, ""),
+          topic: decision.detected_topic || "general",
+          escalated: Boolean(decision.escalate_to_admin),
+          timestamp: Date.now(),
+        }),
+      });
+    } catch (logErr) {
+      console.error("Firebase log error:", logErr);
+    }
+
+    // 3. Admin ko hamesha dikhega (Urgent = Loud Alert, AI-Handled = Silent Log)
+    const logTargetId = process.env.LOG_CHAT_ID || ADMIN_ID;
+    if (logTargetId) {
+      const isUrgent = Boolean(decision.escalate_to_admin);
       const ticketId = `TKT-${Date.now().toString().slice(-5)}`;
+      const clip = (s = "", max = 260) => (s.length > max ? s.slice(0, max) + "..." : s);
+      const cleanAiPlain = decision.reply_to_user.replace(/<[^>]*>/g, "");
+
       const fbSummary = report.exists
         ? `🪙 Coins: <b>${report.coins.toLocaleString()}</b> | 👥 Valid Refs: <b>${report.validReferrals}/${report.minRequiredRefs}</b> (${report.totalReferrals} total)\n` +
-          `🎯 Task Approved: <b>${report.hasApprovedTask ? "Yes ✅" : "No ❌"}</b> | Eligible: <b>${report.isEligibleToWithdraw ? "YES ✅" : "NO ❌"}</b>\n` +
+          `🎯 Task: <b>${report.hasApprovedTask ? "Yes ✅" : "No ❌"}</b> | Eligible: <b>${report.isEligibleToWithdraw ? "YES ✅" : "NO ❌"}</b>\n` +
           `💸 Last Withdraw: <b>${report.latestWithdrawal ? `${report.latestWithdrawal.amount} (${report.latestWithdrawal.status}, ${report.latestWithdrawal.hoursAgo}h ago)` : "None"}</b>`
         : `⚠️ <i>User record not found in Firebase</i>`;
 
-      const adminAlertText =
-        `🚨 <b>ADMIN SUPPORT ALERT</b> (${ticketId})\n` +
+      const headerLine = isUrgent
+        ? `🚨 <b>ADMIN SUPPORT ALERT</b> (${ticketId})`
+        : `🤖 <b>AI AUTO-HANDLED LOG</b> (${ticketId})`;
+
+      const statusLine = isUrgent
+        ? `🧠 <b>Alert Reason:</b> ${escapeHtml(decision.escalation_reason || "Needs manual review")}`
+        : `✅ <b>Status:</b> Auto-replied by AI (No action needed)`;
+
+      const fullLogMessage =
+        `${headerLine}\n` +
         `━━━━━━━━━━━━━━━━━━\n` +
         `👤 <b>User:</b> ${firstName} (${username})\n` +
-        `🆔 <b>User ID:</b> <code>${from.id}</code>\n` +
-        `🏷️ <b>Tag:</b> #UID_${from.id}\n` +
+        `🆔 <b>ID:</b> <code>${from.id}</code> | #UID_${from.id}\n` +
         `📌 <b>Topic:</b> ${escapeHtml(decision.detected_topic || "support")}\n` +
-        `🧠 <b>Alert Reason:</b> ${escapeHtml(decision.escalation_reason || "Needs manual review")}\n` +
+        `${statusLine}\n` +
         `━━━━━━━━━━━━━━━━━━\n` +
-        `📊 <b>Live Firebase Check:</b>\n${fbSummary}\n` +
+        `📊 <b>Firebase:</b>\n${fbSummary}\n` +
         `━━━━━━━━━━━━━━━━━━\n` +
-        `💬 <b>User Message:</b> ${escapeHtml(text || "[Media Attached]")}\n\n` +
-        `<i>↩️ Swipe & Reply to this message to answer the user.</i>`;
+        `💬 <b>User Asked:</b>\n${escapeHtml(text || "[Media Attached]")}\n\n` +
+        `🤖 <b>Bot Replied:</b>\n${escapeHtml(cleanAiPlain)}\n\n` +
+        `<i>↩️ Swipe & Reply here to message this user manually.</i>`;
+
+      // Media caption 1024 char limit se safe rakhne ke liye short version
+      const safeMediaCaption =
+        `${headerLine}\n` +
+        `👤 ${firstName} (${username}) | #UID_${from.id}\n` +
+        `${statusLine}\n\n` +
+        `💬 <b>User:</b> ${escapeHtml(clip(text || "[Media]", 220))}\n` +
+        `🤖 <b>Bot:</b> ${escapeHtml(clip(cleanAiPlain, 320))}\n\n` +
+        `<i>↩️ Reply to answer user.</i>`;
+
+      const targetChat = isUrgent && ADMIN_ID ? ADMIN_ID : logTargetId;
+      const silentFlag = !isUrgent; // AI-handled logs bina sound (silent) aayenge
 
       if (msg.photo) {
         const photoId = msg.photo[msg.photo.length - 1].file_id;
         await tgCall("sendPhoto", {
-          chat_id: ADMIN_ID,
+          chat_id: targetChat,
           photo: photoId,
-          caption: adminAlertText.slice(0, 1020),
+          caption: safeMediaCaption,
           parse_mode: "HTML",
+          disable_notification: silentFlag,
         });
       } else if (msg.document) {
         await tgCall("sendDocument", {
-          chat_id: ADMIN_ID,
+          chat_id: targetChat,
           document: msg.document.file_id,
-          caption: adminAlertText.slice(0, 1020),
+          caption: safeMediaCaption,
           parse_mode: "HTML",
+          disable_notification: silentFlag,
         });
       } else if (msg.video) {
         await tgCall("sendVideo", {
-          chat_id: ADMIN_ID,
+          chat_id: targetChat,
           video: msg.video.file_id,
-          caption: adminAlertText.slice(0, 1020),
+          caption: safeMediaCaption,
           parse_mode: "HTML",
+          disable_notification: silentFlag,
         });
       } else {
         await tgCall("sendMessage", {
-          chat_id: ADMIN_ID,
-          text: adminAlertText,
+          chat_id: targetChat,
+          text: fullLogMessage,
           parse_mode: "HTML",
+          disable_notification: silentFlag,
         });
       }
     }
